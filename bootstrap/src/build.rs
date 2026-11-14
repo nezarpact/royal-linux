@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use crate::build_plan::{BuildPlan, generate_build_plan};
 use crate::config::Config;
 use crate::error::{BuildError, BuildResult, StepFailedInfo};
 use crate::extract::ExtractManager;
@@ -1730,6 +1731,75 @@ impl BuildManager {
                 failed_packages.insert(name);
             } else {
                 let result = self.build(&name, keep_on_failure);
+                if result.is_err() {
+                    failed_packages.insert(name.clone());
+                }
+                results.push(result);
+            }
+        }
+
+        results
+    }
+
+    /// Generates a build plan for a target package and its dependencies.
+    ///
+    /// Returns a `BuildPlan` containing all packages that need to be built
+    /// in dependency-first order, with the target package last.
+    #[allow(dead_code)]
+    pub fn plan_build(&self, target: &str) -> BuildResult<BuildPlan> {
+        generate_build_plan(target, &self.recipes).map_err(BuildError::RecipeValidationFailed)
+    }
+
+    /// Builds a target package and all its dependencies.
+    ///
+    /// This resolves the full dependency chain for the target package and builds
+    /// each package in dependency order. If any dependency fails to build,
+    /// subsequent packages that depend on it are skipped.
+    ///
+    /// Returns a vector of results in build order.
+    #[allow(dead_code)]
+    pub fn build_with_deps(
+        &mut self,
+        target: &str,
+        keep_on_failure: bool,
+    ) -> Vec<BuildResult<BuildResultInfo>> {
+        let plan = match self.plan_build(target) {
+            Ok(plan) => plan,
+            Err(e) => {
+                return vec![Err(e)];
+            }
+        };
+
+        let mut results = Vec::with_capacity(plan.packages.len());
+        let mut failed_packages: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        for entry in &plan.packages {
+            let name = &entry.name;
+
+            // Check if any dependency of this package has failed
+            let recipe = self.recipes.get(name).unwrap();
+            let has_failed_dep = recipe
+                .depends
+                .iter()
+                .any(|dep| failed_packages.contains(dep));
+
+            if has_failed_dep {
+                let dep_list: Vec<String> = recipe
+                    .depends
+                    .iter()
+                    .filter(|dep| failed_packages.contains(*dep))
+                    .cloned()
+                    .collect();
+                let err = BuildError::DependencyFailed(format!(
+                    "skipping '{}' due to failed dependencies: {}",
+                    name,
+                    dep_list.join(", ")
+                ));
+                results.push(Err(err));
+                failed_packages.insert(name.clone());
+            } else {
+                let result = self.build(name, keep_on_failure);
                 if result.is_err() {
                     failed_packages.insert(name.clone());
                 }

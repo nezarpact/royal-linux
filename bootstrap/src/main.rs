@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 mod build;
+mod build_plan;
 mod config;
 mod error;
 mod extract;
@@ -85,6 +86,9 @@ fn print_usage() {
     eprintln!("Build options:");
     eprintln!("  --list                 List available recipes");
     eprintln!("  --all                  Build all recipes");
+    eprintln!("  --with-deps            Build package and its dependencies");
+    eprintln!("  --dry-run              Show build plan without building (requires --with-deps)");
+    eprintln!("  --yes                  Skip confirmation prompt (requires --with-deps)");
     eprintln!("  --keep-on-failure      Keep build directory on failure");
     eprintln!();
     eprintln!("Examples:");
@@ -100,6 +104,9 @@ fn print_usage() {
     eprintln!("  bootstrap build --all");
     eprintln!("  bootstrap build --list");
     eprintln!("  bootstrap build zlib --keep-on-failure");
+    eprintln!("  bootstrap build gcc --with-deps");
+    eprintln!("  bootstrap build gcc --with-deps --dry-run");
+    eprintln!("  bootstrap build gcc --with-deps --yes");
 }
 
 fn run_prerequisite_check() -> Result<(), CliError> {
@@ -577,6 +584,9 @@ fn run_build(
     // Parse build subcommands
     let mut list = false;
     let mut all = false;
+    let mut with_deps = false;
+    let mut dry_run = false;
+    let mut yes = false;
     let mut keep_on_failure = false;
     let mut package_name = None;
 
@@ -599,6 +609,33 @@ fn run_build(
                     ));
                 }
                 all = true;
+                i += 1;
+            }
+            "--with-deps" => {
+                if with_deps {
+                    return Err(CliError::InvalidArgument(
+                        "duplicate option --with-deps".to_string(),
+                    ));
+                }
+                with_deps = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                if dry_run {
+                    return Err(CliError::InvalidArgument(
+                        "duplicate option --dry-run".to_string(),
+                    ));
+                }
+                dry_run = true;
+                i += 1;
+            }
+            "--yes" => {
+                if yes {
+                    return Err(CliError::InvalidArgument(
+                        "duplicate option --yes".to_string(),
+                    ));
+                }
+                yes = true;
                 i += 1;
             }
             "--keep-on-failure" => {
@@ -631,6 +668,16 @@ fn run_build(
             "--list and --all cannot be used together".to_string(),
         ));
     }
+    if list && with_deps {
+        return Err(CliError::ConflictingOptions(
+            "--list and --with-deps cannot be used together".to_string(),
+        ));
+    }
+    if list && dry_run {
+        return Err(CliError::ConflictingOptions(
+            "--list and --dry-run cannot be used together".to_string(),
+        ));
+    }
     if list && keep_on_failure {
         return Err(CliError::ConflictingOptions(
             "--list and --keep-on-failure cannot be used together".to_string(),
@@ -644,6 +691,26 @@ fn run_build(
     if all && package_name.is_some() {
         return Err(CliError::ConflictingOptions(
             "--all cannot be used with a package name".to_string(),
+        ));
+    }
+    if with_deps && !package_name.is_some() {
+        return Err(CliError::ConflictingOptions(
+            "--with-deps requires a package name".to_string(),
+        ));
+    }
+    if dry_run && !package_name.is_some() {
+        return Err(CliError::ConflictingOptions(
+            "--dry-run requires a package name".to_string(),
+        ));
+    }
+    if with_deps && all {
+        return Err(CliError::ConflictingOptions(
+            "--with-deps and --all cannot be used together".to_string(),
+        ));
+    }
+    if dry_run && all {
+        return Err(CliError::ConflictingOptions(
+            "--dry-run and --all cannot be used together".to_string(),
         ));
     }
 
@@ -693,6 +760,68 @@ fn run_build(
     }
 
     if let Some(name) = package_name {
+        if with_deps || dry_run {
+            // Generate and display build plan
+            let plan = manager.plan_build(&name).map_err(CliError::BuildError)?;
+            println!("{}", plan);
+
+            if dry_run {
+                println!("\nDry run complete. No packages were built.");
+                return Ok(());
+            }
+
+            // Require confirmation unless --yes is provided
+            if !yes {
+                print!("\nProceed with build? [y/N]: ");
+                std::io::Write::flush(&mut std::io::stdout()).unwrap();
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input).unwrap();
+                let input = input.trim().to_lowercase();
+                if input != "y" && input != "yes" {
+                    println!("Build cancelled.");
+                    return Ok(());
+                }
+            }
+
+            // Execute the build with dependencies
+            let results = manager.build_with_deps(&name, keep_on_failure);
+            let mut success = 0;
+            let mut failed = 0;
+            let mut skipped = 0;
+
+            for result in results {
+                match result {
+                    Ok(build_result) => {
+                        success += 1;
+                        println!("{} {} [built]", build_result.name, build_result.version);
+                        println!("  Build dir: {}", build_result.build_dir.display());
+                        println!("  Log: {}", build_result.log_path.display());
+                    }
+                    Err(e) => {
+                        let err_msg = format!("{}", e);
+                        if err_msg.contains("skipping") || err_msg.contains("due to failed") {
+                            skipped += 1;
+                        } else {
+                            failed += 1;
+                        }
+                        eprintln!("Error: {}", e);
+                    }
+                }
+            }
+
+            println!(
+                "\nSummary: {} succeeded, {} failed, {} skipped",
+                success, failed, skipped
+            );
+            if failed > 0 {
+                return Err(CliError::BootstrapError(BootstrapError::Build(Box::new(
+                    BuildError::ExecutionFailed("some builds failed".to_string()),
+                ))));
+            }
+            return Ok(());
+        }
+
+        // Regular single-package build (no dependency resolution)
         match manager.build(&name, keep_on_failure) {
             Ok(result) => {
                 println!("{} {} [built]", result.name, result.version);
