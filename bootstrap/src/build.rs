@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::build_plan::{BuildPlan, generate_build_plan};
+use crate::build_state::{check_cache, create_manifest};
 use crate::config::Config;
 use crate::error::{BuildError, BuildResult, StepFailedInfo};
 use crate::extract::ExtractManager;
@@ -1465,6 +1466,9 @@ impl BuildManager {
         let staging_dir = self.package_staging_dir(&recipe);
         let log_path = self.log_path(&recipe);
 
+        // Track build start time for manifest
+        let build_start = std::time::Instant::now();
+
         // Create log directory
         fs::create_dir_all(self.log_dir()).map_err(BuildError::from)?;
 
@@ -1677,6 +1681,26 @@ impl BuildManager {
             eprintln!("{}", footer_entry.format());
         }
 
+        // Write build state manifest
+        let source_def = self.get_source_def(&recipe)?;
+        let build_duration = build_start.elapsed();
+        // Get all recipes for dependency fingerprint computation
+        let all_recipes: HashMap<String, BuildRecipe> = self.recipes.iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Err(e) = create_manifest(&recipe, source_def, &self.config, &staging_dir, build_duration, &log_path, &all_recipes) {
+            let error_entry = LogEntry::new(
+                LogLevel::Warn,
+                format!("Failed to write build state manifest: {}", e),
+            )
+            .with_package(recipe.name.clone());
+            self.write_log(&mut log_file, &error_entry)?;
+            if self.config.build.verbose {
+                eprintln!("{}", error_entry.format());
+            }
+            // Don't fail the build for manifest write failure
+        }
+
         Ok(BuildResultInfo {
             name: recipe.name,
             version: recipe.version,
@@ -1756,12 +1780,15 @@ impl BuildManager {
     /// each package in dependency order. If any dependency fails to build,
     /// subsequent packages that depend on it are skipped.
     ///
+    /// If `force_rebuild` is true, all packages will be rebuilt regardless of cache status.
+    ///
     /// Returns a vector of results in build order.
     #[allow(dead_code)]
     pub fn build_with_deps(
         &mut self,
         target: &str,
         keep_on_failure: bool,
+        force_rebuild: bool,
     ) -> Vec<BuildResult<BuildResultInfo>> {
         let plan = match self.plan_build(target) {
             Ok(plan) => plan,
@@ -1799,15 +1826,52 @@ impl BuildManager {
                 results.push(Err(err));
                 failed_packages.insert(name.clone());
             } else {
-                let result = self.build(name, keep_on_failure);
-                if result.is_err() {
-                    failed_packages.insert(name.clone());
+                // Check cache unless force_rebuild is true
+                let should_build = if force_rebuild {
+                    true
+                } else {
+                    let source_def = match self.get_source_def(recipe) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            results.push(Err(e));
+                            failed_packages.insert(name.clone());
+                            continue;
+                        }
+                    };
+                    let cache_status = check_cache(name, &recipe.version, recipe, source_def, &self.config);
+                    if cache_status.is_valid() {
+                        // Package is cached - create a synthetic result
+                        let cached_result = self.create_cached_result(recipe);
+                        results.push(Ok(cached_result));
+                        false
+                    } else {
+                        true
+                    }
+                };
+
+                if should_build {
+                    let result = self.build(name, keep_on_failure);
+                    if result.is_err() {
+                        failed_packages.insert(name.clone());
+                    }
+                    results.push(result);
                 }
-                results.push(result);
             }
         }
 
         results
+    }
+
+    /// Creates a BuildResultInfo for a cached package.
+    fn create_cached_result(&self, recipe: &BuildRecipe) -> BuildResultInfo {
+        BuildResultInfo {
+            name: recipe.name.clone(),
+            version: recipe.version.clone(),
+            build_dir: self.package_build_dir(recipe),
+            staging_dir: None, // No staging dir for cached packages
+            log_path: self.log_path(recipe),
+            success: true,
+        }
     }
 
     /// Resolves build order based on dependencies.

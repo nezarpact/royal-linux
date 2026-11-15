@@ -4,6 +4,7 @@ use std::process::Command;
 
 mod build;
 mod build_plan;
+mod build_state;
 mod config;
 mod error;
 mod extract;
@@ -90,6 +91,7 @@ fn print_usage() {
     eprintln!("  --dry-run              Show build plan without building (requires --with-deps)");
     eprintln!("  --yes                  Skip confirmation prompt (requires --with-deps)");
     eprintln!("  --keep-on-failure      Keep build directory on failure");
+    eprintln!("  --force                Force rebuild even if cached");
     eprintln!();
     eprintln!("Examples:");
     eprintln!("  bootstrap fetch zlib");
@@ -107,6 +109,7 @@ fn print_usage() {
     eprintln!("  bootstrap build gcc --with-deps");
     eprintln!("  bootstrap build gcc --with-deps --dry-run");
     eprintln!("  bootstrap build gcc --with-deps --yes");
+    eprintln!("  bootstrap build gcc --with-deps --force");
 }
 
 fn run_prerequisite_check() -> Result<(), CliError> {
@@ -588,6 +591,7 @@ fn run_build(
     let mut dry_run = false;
     let mut yes = false;
     let mut keep_on_failure = false;
+    let mut force = false;
     let mut package_name = None;
 
     let mut i = 0;
@@ -645,6 +649,15 @@ fn run_build(
                     ));
                 }
                 keep_on_failure = true;
+                i += 1;
+            }
+            "--force" => {
+                if force {
+                    return Err(CliError::InvalidArgument(
+                        "duplicate option --force".to_string(),
+                    ));
+                }
+                force = true;
                 i += 1;
             }
             arg if !arg.starts_with('-') => {
@@ -784,7 +797,7 @@ fn run_build(
             }
 
             // Execute the build with dependencies
-            let results = manager.build_with_deps(&name, keep_on_failure);
+            let results = manager.build_with_deps(&name, keep_on_failure, force);
             let mut success = 0;
             let mut failed = 0;
             let mut skipped = 0;

@@ -170,6 +170,9 @@ pub struct DirectoryConfig {
     /// Staging directory (where packages are installed before publishing to sysroot).
     #[serde(default = "default_staging_dir")]
     pub staging: PathBuf,
+    /// Build state directory (where build manifests are stored).
+    #[serde(default = "default_state_dir")]
+    pub state: PathBuf,
 }
 
 fn default_workspace_dir() -> PathBuf {
@@ -204,6 +207,10 @@ fn default_staging_dir() -> PathBuf {
     PathBuf::from("workspace/staging")
 }
 
+fn default_state_dir() -> PathBuf {
+    PathBuf::from("workspace/state")
+}
+
 impl Default for DirectoryConfig {
     fn default() -> Self {
         Self {
@@ -215,6 +222,7 @@ impl Default for DirectoryConfig {
             sysroot: default_sysroot_dir(),
             logs: default_logs_dir(),
             staging: default_staging_dir(),
+            state: default_state_dir(),
         }
     }
 }
@@ -230,6 +238,7 @@ impl DirectoryConfig {
         self.sysroot = resolve_relative_path(config_dir, &self.sysroot);
         self.logs = resolve_relative_path(config_dir, &self.logs);
         self.staging = resolve_relative_path(config_dir, &self.staging);
+        self.state = resolve_relative_path(config_dir, &self.state);
     }
 }
 
@@ -480,6 +489,7 @@ mod tests {
             sysroot: PathBuf::from("workspace/sysroot"),
             logs: PathBuf::from("workspace/logs"),
             staging: PathBuf::from("workspace/staging"),
+            state: PathBuf::from("workspace/state"),
         };
 
         dirs.resolve_paths(config_dir);
@@ -507,6 +517,7 @@ mod tests {
             sysroot: PathBuf::from("/absolute/sysroot"),
             logs: PathBuf::from("/absolute/logs"),
             staging: PathBuf::from("/absolute/staging"),
+            state: PathBuf::from("/absolute/state"),
         };
 
         dirs.resolve_paths(config_dir);
